@@ -4,7 +4,13 @@ from pydantic import BaseModel
 
 app = FastAPI()
 
-books= []
+books= [
+    {"id": 1, "title": "1984", "author": "George Orwell", "publisher": "Secker & Warburg", "published_date": "1949-06-08", "language": "English", "page_count": 328},
+    {"id": 2    , "title": "To Kill a Mockingbird", "author": "Harper Lee", "publisher": "J.B. Lippincott & Co.", "published_date": "1960-07-11", "language": "English", "page_count": 281},
+    {"id": 3, "title": "The Great Gatsby", "author": "F. Scott Fitzgerald", "publisher": "Charles Scribner's Sons", "published_date": "1925-04-10", "language": "English", "page_count": 180},
+    {"id": 4, "title": "Pride and Prejudice", "author": "Jane Austen", "publisher": "T. Egerton", "published_date": "1813-01-28", "language": "English", "page_count": 432},
+    {"id": 5, "title": "Moby Dick", "author": "Herman Melville", "publisher": "Harper & Brothers", "published_date": "1851-10-18", "language": "English", "page_count": 635}
+]
 class Book(BaseModel):
     id: int
     title: str
