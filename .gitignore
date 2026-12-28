@@ -5,3 +5,4 @@
 /Bookly/book-env/include
 
 .env
+.venv/

@@ -24,20 +24,43 @@ ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "60")
 password_hash = PasswordHash.recommended()
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
-# Global MongoDB client reference
-db_client: Optional[AsyncMongoClient] = None
-db = None
+# Cached client/db handles for warm serverless reuse
+_client: Optional[AsyncMongoClient] = None
+_db = None
+_indexes_ready = False
+
+
+async def get_db():
+    global _client, _db, _indexes_ready
+    if _client is None:
+        _client = AsyncMongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
+        _db = _client[DB_NAME]
+    if not _indexes_ready:
+        await _db["users"].create_index("username", unique=True)
+        _indexes_ready = True
+    return _db
+
+
+async def get_client() -> AsyncMongoClient:
+    await get_db()
+    assert _client is not None
+    return _client
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global db_client, db
-    db_client = AsyncMongoClient(MONGO_URI)
-    db = db_client[DB_NAME]
-    # Ensure unique username index
-    await db["users"].create_index("username", unique=True)
+    global _client, _db, _indexes_ready
+    try:
+        await get_db()
+    except Exception:
+        # Allow app boot so /health can report DB errors cleanly instead of crashing import
+        pass
     yield
-    await db_client.close()
+    if _client is not None:
+        await _client.close()
+        _client = None
+        _db = None
+        _indexes_ready = False
 
 
 app = FastAPI(
@@ -78,7 +101,6 @@ class ItemCreate(BaseModel):
 
 class ItemReplace(ItemCreate):
     """Used for PUT (full replacement)."""
-    pass
 
 
 class ItemPatch(BaseModel):
@@ -135,7 +157,10 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
 
-async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> dict:
+async def get_current_user(
+    token: Annotated[str, Depends(oauth2_scheme)],
+    database=Depends(get_db),
+) -> dict:
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Could not validate credentials",
@@ -149,7 +174,7 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> dic
     except jwt.InvalidTokenError:
         raise credentials_exception
 
-    user = await db["users"].find_one({"username": username})
+    user = await database["users"].find_one({"username": username})
     if user is None:
         raise credentials_exception
     return user
@@ -159,8 +184,8 @@ async def get_current_user(token: Annotated[str, Depends(oauth2_scheme)]) -> dic
 # Health Check
 # ---------------------------------------------------------------------------
 @app.get("/health", tags=["Health"])
-async def health_check():
-    await db_client.admin.command("ping")
+async def health_check(client: Annotated[AsyncMongoClient, Depends(get_client)]):
+    await client.admin.command("ping")
     return {"status": "ok", "database": DB_NAME}
 
 
@@ -173,8 +198,8 @@ async def health_check():
     status_code=status.HTTP_201_CREATED,
     tags=["Auth"],
 )
-async def register(user: UserRegister):
-    existing = await db["users"].find_one({"username": user.username})
+async def register(user: UserRegister, database=Depends(get_db)):
+    existing = await database["users"].find_one({"username": user.username})
     if existing:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -186,7 +211,7 @@ async def register(user: UserRegister):
         "hashed_password": password_hash.hash(user.password),
         "created_at": datetime.now(timezone.utc),
     }
-    result = await db["users"].insert_one(doc)
+    result = await database["users"].insert_one(doc)
     return {
         "id": str(result.inserted_id),
         "username": user.username,
@@ -195,8 +220,11 @@ async def register(user: UserRegister):
 
 
 @app.post("/auth/login", response_model=Token, tags=["Auth"])
-async def login(form_data: Annotated[OAuth2PasswordRequestForm, Depends()]):
-    user = await db["users"].find_one({"username": form_data.username})
+async def login(
+    form_data: Annotated[OAuth2PasswordRequestForm, Depends()],
+    database=Depends(get_db),
+):
+    user = await database["users"].find_one({"username": form_data.username})
     if not user or not password_hash.verify(form_data.password, user["hashed_password"]):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -228,6 +256,7 @@ async def read_users_me(current_user: Annotated[dict, Depends(get_current_user)]
 async def create_item(
     item: ItemCreate,
     current_user: Annotated[dict, Depends(get_current_user)],
+    database=Depends(get_db),
 ):
     now = datetime.now(timezone.utc)
     doc = {
@@ -236,7 +265,7 @@ async def create_item(
         "created_at": now,
         "updated_at": now,
     }
-    result = await db["items"].insert_one(doc)
+    result = await database["items"].insert_one(doc)
     doc["_id"] = result.inserted_id
     return serialize_item(doc)
 
@@ -244,6 +273,7 @@ async def create_item(
 @app.get("/items", response_model=list[ItemResponse], tags=["Items"])
 async def list_items(
     current_user: Annotated[dict, Depends(get_current_user)],
+    database=Depends(get_db),
     limit: int = Query(10, ge=1, le=100),
     skip: int = Query(0, ge=0),
     in_stock: Optional[bool] = None,
@@ -252,7 +282,7 @@ async def list_items(
     if in_stock is not None:
         query["in_stock"] = in_stock
 
-    cursor = db["items"].find(query).skip(skip).limit(limit)
+    cursor = database["items"].find(query).skip(skip).limit(limit)
     docs = await cursor.to_list(length=limit)
     return [serialize_item(d) for d in docs]
 
@@ -261,9 +291,10 @@ async def list_items(
 async def get_item(
     item_id: str,
     current_user: Annotated[dict, Depends(get_current_user)],
+    database=Depends(get_db),
 ):
     oid = parse_object_id(item_id)
-    doc = await db["items"].find_one({"_id": oid})
+    doc = await database["items"].find_one({"_id": oid})
     if not doc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -277,10 +308,11 @@ async def replace_item(
     item_id: str,
     item: ItemReplace,
     current_user: Annotated[dict, Depends(get_current_user)],
+    database=Depends(get_db),
 ):
     """Full replacement of an item."""
     oid = parse_object_id(item_id)
-    existing = await db["items"].find_one({"_id": oid})
+    existing = await database["items"].find_one({"_id": oid})
     if not existing:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -298,7 +330,7 @@ async def replace_item(
         "created_at": existing["created_at"],
         "updated_at": datetime.now(timezone.utc),
     }
-    await db["items"].replace_one({"_id": oid}, replacement)
+    await database["items"].replace_one({"_id": oid}, replacement)
     replacement["_id"] = oid
     return serialize_item(replacement)
 
@@ -308,10 +340,11 @@ async def update_item_partial(
     item_id: str,
     item: ItemPatch,
     current_user: Annotated[dict, Depends(get_current_user)],
+    database=Depends(get_db),
 ):
     """Partial update of an item (only updates provided fields)."""
     oid = parse_object_id(item_id)
-    existing = await db["items"].find_one({"_id": oid})
+    existing = await database["items"].find_one({"_id": oid})
     if not existing:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -331,8 +364,8 @@ async def update_item_partial(
         )
     updates["updated_at"] = datetime.now(timezone.utc)
 
-    await db["items"].update_one({"_id": oid}, {"$set": updates})
-    updated = await db["items"].find_one({"_id": oid})
+    await database["items"].update_one({"_id": oid}, {"$set": updates})
+    updated = await database["items"].find_one({"_id": oid})
     return serialize_item(updated)
 
 
@@ -344,9 +377,10 @@ async def update_item_partial(
 async def delete_item(
     item_id: str,
     current_user: Annotated[dict, Depends(get_current_user)],
+    database=Depends(get_db),
 ):
     oid = parse_object_id(item_id)
-    existing = await db["items"].find_one({"_id": oid})
+    existing = await database["items"].find_one({"_id": oid})
     if not existing:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -358,5 +392,5 @@ async def delete_item(
             detail="Not authorized to delete this item",
         )
 
-    await db["items"].delete_one({"_id": oid})
+    await database["items"].delete_one({"_id": oid})
     return None
