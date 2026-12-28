@@ -3,3 +3,5 @@
 /Bookly/book-env/bin
 /Bookly/book-env/lib
 /Bookly/book-env/include
+
+.env
